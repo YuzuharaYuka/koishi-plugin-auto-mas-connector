@@ -316,10 +316,13 @@ export function normalizeCategorySettings(input: unknown): NotifyCategorySetting
 }
 
 export function resolveCategory(input: string): string | undefined {
-  const text = input.trim()
+  const text = String(input ?? '').trim()
   if (!text) return undefined
+  // 类别代码是 camelCase（sixStar），不能先 toLowerCase 再查表，否则大小写切换的键永远查不到
   const lower = text.toLowerCase()
-  if (Object.prototype.hasOwnProperty.call(NOTIFICATION_CATEGORIES, lower)) return lower
+  for (const code of Object.keys(NOTIFICATION_CATEGORIES)) {
+    if (code.toLowerCase() === lower) return code
+  }
   for (const [code, label] of Object.entries(NOTIFICATION_CATEGORIES)) {
     if (text === label) return code
   }

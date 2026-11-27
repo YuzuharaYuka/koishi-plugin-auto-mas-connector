@@ -1,5 +1,6 @@
 import type { AutoMasClient } from './client';
 import type { Config } from './config';
+import { type PushServerState } from './push';
 import type { CoreHealth, HistoryDetail, HistorySearchOut, PowerCountdownSnapshot, QueueGetOut, QueueItemGetOut, ScriptsGetOut, SettingGetOut, TaskRuntimeSnapshot, TaskStatus, UserGetOut } from './types';
 /** 完整的 UUID 在手机上会折行，默认只显示前 8 位，指令支持前缀匹配 */
 export declare function shortId(value: string): string;
@@ -9,7 +10,7 @@ export interface PushSettingInfo {
     tokenConfigured: boolean;
 }
 export declare function readPushSetting(setting: SettingGetOut | undefined): PushSettingInfo;
-export declare function formatStatus(health: CoreHealth, snapshot: TaskRuntimeSnapshot, push?: PushSettingInfo): string;
+export declare function formatStatus(health: CoreHealth, snapshot: TaskRuntimeSnapshot, push?: PushSettingInfo, channel?: Pick<PushServerState, 'connected' | 'mode'>): string;
 export declare function formatTaskList(snapshot: TaskRuntimeSnapshot): string;
 export declare function formatTaskStatus(task: TaskStatus): string;
 export declare function formatQueueList(result: QueueGetOut, verbose?: boolean): string;

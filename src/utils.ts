@@ -105,20 +105,109 @@ export function expectedPushAddress(config: {
   return `ws://${host}:${port}${config.listenPath}`
 }
 
-/** AUTO-MAS 的 HTML 正文转纯文本，保留换行与表格分隔 */
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  apos: "'",
+  copy: '©',
+  gt: '>',
+  hellip: '…',
+  lt: '<',
+  mdash: '—',
+  middot: '·',
+  nbsp: ' ',
+  ndash: '–',
+  quot: '"',
+  reg: '®',
+}
+
+export function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (raw, code: string) => {
+    const lower = code.toLowerCase()
+    if (lower.startsWith('#x')) return fromCodePoint(Number.parseInt(lower.slice(2), 16), raw)
+    if (lower.startsWith('#')) return fromCodePoint(Number.parseInt(lower.slice(1), 10), raw)
+    return HTML_ENTITIES[lower] ?? raw
+  })
+}
+
+function fromCodePoint(point: number, fallback: string): string {
+  if (!Number.isInteger(point) || point <= 0 || point > 0x10ffff) return fallback
+  try {
+    return String.fromCodePoint(point)
+  } catch {
+    return fallback
+  }
+}
+
+export interface HtmlImageRef {
+  src: string
+  alt: string
+}
+
+/** 取出 HTML 里的图片地址；AUTO-MAS 的六星喜报正文就是一张图，需要单独处理 */
+export function extractHtmlImages(input: string): HtmlImageRef[] {
+  const images: HtmlImageRef[] = []
+  const pattern = /<img\b[^>]*>/gi
+  const source = input.replace(/<!--[\s\S]*?-->/g, '')
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(source)) !== null) {
+    const src = readAttribute(match[0], 'src')
+    if (!src) continue
+    images.push({ src, alt: readAttribute(match[0], 'alt') })
+  }
+  return images
+}
+
+function readAttribute(tag: string, name: 'src' | 'alt'): string {
+  const pattern = name === 'src'
+    ? /\bsrc\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i
+    : /\balt\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i
+  const match = pattern.exec(tag)
+  return decodeHtmlEntities(match?.[2] ?? match?.[3] ?? match?.[4] ?? '').trim()
+}
+
+/**
+ * AUTO-MAS 的 HTML 正文转纯文本，保留换行、表格分隔与图片替代文字。
+ * 图片地址不能当正文，但 alt 是唯一的文字线索（六星喜报的整页模板只带一张图）。
+ */
 export function htmlToText(input: string): string {
-  return input
+  const stripped = input
+    .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|tr|h[1-6]|li|table|section|article)>/gi, '\n')
+    .replace(/<img\b[^>]*>/gi, (tag) => {
+      const alt = readAttribute(tag, 'alt')
+      return alt ? `\n${alt}\n` : ''
+    })
+    .replace(/<\/(p|div|tr|h[1-6]|li|table|section|article|blockquote|body|html)>/gi, '\n')
     .replace(/<\/t[dh]>/gi, '\t')
     .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&amp;/gi, '&')
+  return decodeHtmlEntities(stripped)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/** Markdown 正文转纯文本；图片只保留替代文字，链接只保留标题 */
+export function markdownToText(input: string): string {
+  return input
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_raw, alt: string) => alt)
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(\*|_)(.+?)\1/g, '$2')
+    .replace(/~~(.+?)~~/g, '$1')
+    .replace(/^\s{0,3}[-*+]\s+/gm, '· ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/** 去掉正文里的内部图片地址，避免把 notify-image:// 当成文字发给用户 */
+export function stripImageReferences(input: string): string {
+  return input
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_raw, alt: string) => alt)
+    .replace(/notify-image:\/\/[^\s)>\]]*/gi, '')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()

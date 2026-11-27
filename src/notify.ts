@@ -1,67 +1,174 @@
 import { h, type Bot, type Context, type Element } from 'koishi'
 import type { Config, NotifyTarget } from './config'
+import { NOTIFICATION_CATEGORIES, MAX_MESSAGE_LENGTH } from './constants'
 import { renderNotificationImage } from './image'
 import type { PushPayload } from './types'
-import { MAX_MESSAGE_LENGTH, NOTIFICATION_CATEGORIES } from './constants'
-import { debugLog, getErrorMessage, htmlToText, logger } from './utils'
+import {
+  debugLog,
+  extractHtmlImages,
+  getErrorMessage,
+  htmlToText,
+  logger,
+  markdownToText,
+  stripImageReferences,
+} from './utils'
 
-interface RenderedNotification {
-  /** 用于分类与文本回退的纯文本 */
+/** 通知图片：本地数据，或可直接交给平台下载的地址 */
+export type NotificationImage = Buffer | string
+
+export interface RenderedNotification {
+  /** 用于分类、文本发送与状态展示的纯文本 */
   text: string
-  /** 文本渲染出的图片，渲染失败为空 */
-  image?: Buffer
+  /** 图片推送或内嵌图片；文本渲染失败时为空 */
+  image?: NotificationImage
+  /** 图片来自推送内容本身，不需要再按文本绘制 */
+  sourceImage?: boolean
 }
 
-/** 按 AUTO-MAS 的 msgtype 渲染通知：text / html / picture */
-export async function renderPayload(payload: PushPayload, options: { sendImages: boolean; notifyImage: boolean; imageWidth: number; debug: boolean }): Promise<RenderedNotification | undefined> {
-  const type = typeof payload.msgtype === 'string' ? payload.msgtype.toLowerCase() : 'text'
+export interface RenderOutcome {
+  notification?: RenderedNotification
+  /** 没有生成通知内容时的原因，用于日志与状态展示 */
+  reason?: string
+}
+
+export interface RenderOptions {
+  sendImages: boolean
+  notifyImage: boolean
+  imageWidth: number
+  debug: boolean
+}
+
+export type TestKind = 'default' | 'sixstar'
+
+export interface PushRecord {
+  at: number
+  msgtype: string
+  size: number
+  categories: string[]
+  outcome: 'sent' | 'dropped'
+  reason?: string
+  targets: string[]
+  failures: string[]
+}
+
+export interface NotifyReport {
+  enabled: boolean
+  enabledCategories: string[]
+  /** 配置表里没有列出的类别，这些类别的推送会被丢弃 */
+  missingCategories: string[]
+  targets: Array<{ label: string; events: string[]; keywords: string }>
+  received: number
+  sent: number
+  dropped: number
+  last?: PushRecord
+}
+
+interface DeliverResult {
+  label: string
+  ok: boolean
+  error?: string
+  mode?: string
+}
+
+const WARN_INTERVAL = 5 * 60_000
+
+/** AUTO-MAS 的六星喜报固定正文，用于本地样例 */
+const SIX_STAR_SAMPLE: PushPayload = {
+  msgtype: 'html',
+  message: '<h2>喜报: 账号 测试账号 公招出六星啦！</h2><p>好羡慕~</p><p>AUTO-MAS 敬上</p>',
+}
+
+/**
+ * 按 AUTO-MAS 的 msgtype 渲染通知：text / html / markdown / picture。
+ * AUTO-MAS 5.7 起六星喜报会以整页 HTML 或 HTML 片段推送，正文可能只有一张图，
+ * 这里必须先取图片再退回文字，否则整条通知会被当成空内容丢掉。
+ */
+export async function renderPayload(payload: PushPayload, options: RenderOptions): Promise<RenderOutcome> {
+  const type = typeof payload.msgtype === 'string' && payload.msgtype.trim()
+    ? payload.msgtype.trim().toLowerCase()
+    : 'text'
   const message = typeof payload.message === 'string' ? payload.message : ''
-  if (!message.trim()) return undefined
+  if (!message.trim()) return { reason: '推送内容为空' }
 
   if (type === 'picture') {
-    if (!options.sendImages) return undefined
-    const image = decodeBase64Image(message)
-    if (!image) {
-      debugLog(options.debug, '通知', '收到无法识别的图片推送')
-      return undefined
+    if (!options.sendImages) return { reason: '图片转发已关闭' }
+    const url = message.trim()
+    if (isHttpUrl(url)) {
+      return { notification: { text: 'AUTO-MAS 图片通知', image: url, sourceImage: true } }
     }
-    return { text: 'AUTO-MAS 图片通知', image: image.buffer }
+    const image = decodeBase64Image(url)
+    if (!image) return { reason: '图片数据无法识别' }
+    return { notification: { text: 'AUTO-MAS 图片通知', image, sourceImage: true } }
   }
 
-  const text = type === 'html' ? htmlToText(message) : message
-  if (!text.trim()) return undefined
+  if (type === 'html') return renderHtml(message, options)
 
-  if (type === 'html' && options.notifyImage) {
-    try {
-      const html = text
-        .split(new RegExp('\r?\n'))
-        .map(line => line.trim())
-        .filter(Boolean)
-        .map(line => `<p>${escapeHtml(line)}</p>`)
-        .join('')
-      const image = await renderNotificationImage(html, { width: options.imageWidth })
-      if (image) return { text, image }
-      debugLog(true, 'notify', '文本渲染图片为空，回退文本')
-    } catch (error) {
-      debugLog(options.debug, '通知', `文本渲染图片失败，回退文本: ${getErrorMessage(error)}`)
+  // text / markdown / 未知类型按文字处理，先清掉内部图片地址，避免把 notify-image:// 发给用户
+  const text = type === 'markdown' ? markdownToText(message) : stripImageReferences(message)
+  if (!text.trim()) return { reason: '推送正文为空' }
+  return { notification: { text } }
+}
+
+async function renderHtml(message: string, options: RenderOptions): Promise<RenderOutcome> {
+  const text = htmlToText(message)
+  const images = extractHtmlImages(message)
+  const altOnly = Boolean(text) && images.some((image) => image.alt.trim() === text)
+  // 正文只有图片（或只剩图片替代文字）时直接转发图片，六星喜报就是这种结构
+  if (options.sendImages && (!text || altOnly)) {
+    for (const image of images) {
+      if (isHttpUrl(image.src)) {
+        return { notification: { text: text || image.alt || 'AUTO-MAS 图片通知', image: image.src, sourceImage: true } }
+      }
+      const data = decodeBase64Image(image.src)
+      if (data) return { notification: { text: text || image.alt || 'AUTO-MAS 图片通知', image: data, sourceImage: true } }
     }
   }
-  return { text }
+  if (!text) {
+    if (!images.length) return { reason: '推送正文为空' }
+    return { reason: options.sendImages ? '推送正文只有图片，且图片数据无法读取' : '推送正文只有图片，且图片转发已关闭' }
+  }
+  if (!options.notifyImage) return { notification: { text } }
+
+  try {
+    const html = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => `<p>${escapeHtml(line)}</p>`)
+      .join('')
+    const image = await renderNotificationImage(html, { width: options.imageWidth })
+    if (image) return { notification: { text, image } }
+    debugLog(options.debug, '通知', '文本渲染图片为空，回退文本')
+  } catch (error) {
+    debugLog(options.debug, '通知', `文本渲染图片失败，回退文本: ${getErrorMessage(error)}`)
+  }
+  return { notification: { text } }
 }
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-function decodeBase64Image(value: string): { buffer: Buffer; mime: string } | undefined {
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value.trim())
+}
+
+/** 只接受带图片文件头的 base64，避免把普通文本或 URL 解码成乱码图片发出去 */
+function decodeBase64Image(value: string): Buffer | undefined {
   const trimmed = value.trim()
+  if (!trimmed) return undefined
   const dataUrl = /^data:(image\/[\w+.-]+);base64,(.+)$/i.exec(trimmed)
   const base64 = (dataUrl ? dataUrl[2] : trimmed).replace(/\s+/g, '')
   if (!base64) return undefined
-  const buffer = Buffer.from(base64, 'base64')
-  if (!buffer.length) return undefined
-  const mime = detectMime(buffer) ?? (dataUrl ? dataUrl[1] : 'image/png')
-  return { buffer, mime }
+  if (!dataUrl && !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return undefined
+  let buffer: Buffer
+  try {
+    buffer = Buffer.from(base64, 'base64')
+  } catch {
+    return undefined
+  }
+  if (buffer.length < 8) return undefined
+  return detectMime(buffer) ? buffer : undefined
 }
 
 function detectMime(buffer: Buffer): string | undefined {
@@ -78,12 +185,13 @@ export function classifyNotification(text: string): string[] {
   const add = (key: string) => {
     if (!categories.includes(key)) categories.push(key)
   }
-  if (/测试|test/i.test(text)) add('test')
-  if (/六星|喜报/i.test(text)) add('sixStar')
+  if (/测试|\btest\b/i.test(text)) add('test')
+  // 六星喜报的标题带「六星」或「喜报」，正文固定是「好羡慕~」；任一命中都算六星
+  if (/六星|6星|喜报|好羡慕/i.test(text)) add('sixStar')
   if (/签到/i.test(text)) add('sign')
   if (/材料|收获/i.test(text)) add('material')
   if (/活动|卡池|公告|理智/i.test(text)) add('activity')
-  if (/异常|失败|错误|未送达|error/i.test(text)) add('error')
+  if (/\berror\b|异常|失败|错误|未送达/i.test(text)) add('error')
   if (/统计报告|统计|报告/i.test(text)) add('statistic')
   if (/自动代理|任务|完成|成功/i.test(text)) add('task')
   if (!categories.length) add('other')
@@ -115,7 +223,11 @@ export function splitMessage(text: string, limit = MAX_MESSAGE_LENGTH): string[]
 }
 
 export class Notifier {
-  private warned = false
+  private readonly warnings = new Map<string, number>()
+  private record?: PushRecord
+  private received = 0
+  private sent = 0
+  private dropped = 0
 
   constructor(
     private readonly ctx: Context,
@@ -123,129 +235,211 @@ export class Notifier {
   ) {}
 
   async handle(payload: PushPayload): Promise<void> {
-    if (!this.config.notifyEnabled) {
-      debugLog(this.config.debug, 'notify', '通知开关关闭，已忽略推送')
-      return
+    try {
+      await this.process(payload)
+    } catch (error) {
+      // 推送在独立回调里触发，这里兜住所有异常，避免一个坏 payload 变成未处理的 Promise
+      logger.error('[通知] 处理推送时出现异常', error)
     }
+  }
 
-    const kind = typeof payload.msgtype === 'string' ? payload.msgtype : 'text'
-    const size = typeof payload.message === 'string' ? payload.message.length : 0
-    debugLog(this.config.debug, 'notify', `收到推送：msgtype=${kind}，长度=${size}`)
-    const rendered = await renderPayload(payload, {
+  /** 最近一次推送与累计计数，供 mas推送 / mas状态 展示 */
+  getReport(): NotifyReport {
+    const configured = this.config.notifyEvents.map((item) => item.category)
+    return {
+      enabled: this.config.notifyEnabled,
+      enabledCategories: this.config.notifyEvents.filter((item) => item.enabled).map((item) => item.category),
+      missingCategories: Object.keys(NOTIFICATION_CATEGORIES).filter((category) => !configured.includes(category)),
+      targets: this.config.notifyTargets.map((target) => ({
+        label: describeTarget(target),
+        events: target.events,
+        keywords: target.keywords,
+      })),
+      received: this.received,
+      sent: this.sent,
+      dropped: this.dropped,
+      last: this.record,
+    }
+  }
+
+  /**
+   * 发送一条本地测试消息，忽略类别过滤。
+   * 走与真实推送相同的渲染与发送路径，用来验证六星喜报这类图片通知。
+   */
+  async sendTest(kind: TestKind = 'default'): Promise<string> {
+    if (!this.config.notifyTargets.length) {
+      return '还没有配置推送目标，请先在通知配置里添加平台、会话类型和会话 ID。'
+    }
+    const payload = kind === 'sixstar'
+      ? SIX_STAR_SAMPLE
+      : {
+          msgtype: 'text',
+          message: `AUTO-MAS 测试通知\n时间：${new Date().toLocaleString('zh-CN', { hour12: false })}\n收到这条消息说明 Koishi 到聊天平台的链路正常。`,
+        }
+    const outcome = await renderPayload(payload, {
       sendImages: this.config.sendImages,
       notifyImage: this.config.notifyImage,
       imageWidth: this.config.imageWidth,
       debug: this.config.debug,
     })
-    if (!rendered) return
+    if (!outcome.notification) {
+      return `测试通知没有可发送的内容：${outcome.reason ?? '未知原因'}`
+    }
 
+    const rendered = outcome.notification
     const categories = classifyNotification(rendered.text)
-    debugLog(this.config.debug, 'notify', `类别：${categories.join(',')}`)
-    if (!this.acceptGlobally(categories)) {
-      debugLog(this.config.debug, 'notify', `类别 ${categories.join(',')} 被全局配置过滤`)
-      return
+    const lines: string[] = [kind === 'sixstar' ? '六星样例已处理：' : '测试通知已处理：']
+    if (kind === 'sixstar' && !this.acceptGlobally(categories)) {
+      lines.push(`提示：接收类别没有启用${describeCategories(categories)}，真实的六星推送会被丢弃`)
     }
-
-    const targets = this.config.notifyTargets.filter((target) => {
-      const accepted = this.acceptTarget(target, categories, rendered.text)
-      return accepted
-    })
-    if (!targets.length) {
-      if (!this.warned) {
-        logger.warn('收到 AUTO-MAS 推送，但没有匹配的推送目标，请检查通知配置。')
-        this.warned = true
-      }
-      return
-    }
-
-    await Promise.all(targets.map((target) => this.deliver(target, rendered)))
-  }
-
-  /** 发送一条测试消息到所有目标，忽略类别过滤 */
-  async sendTest(): Promise<string> {
-    if (!this.config.notifyTargets.length) {
-      return '还没有配置推送目标，请先在通知配置里添加平台、会话类型和会话 ID。'
-    }
-
-    const message = `AUTO-MAS 测试通知\n时间：${new Date().toLocaleString('zh-CN', { hour12: false })}\n收到这条消息说明 Koishi 到聊天平台的链路正常。`
-    const lines: string[] = []
     for (const target of this.config.notifyTargets) {
+      const label = describeTarget(target)
       const bots = this.activeBots(target.platform)
       if (!bots.length) {
-        lines.push(`- ${describeTarget(target)}：平台机器人未连接`)
+        lines.push(`- ${label}：平台机器人未连接`)
         continue
       }
-      let sent = false
-      let lastError = ''
-      for (const bot of bots) {
-        try {
-          await this.sendTo(bot, target, message)
-          sent = true
-          break
-        } catch (error) {
-          lastError = getErrorMessage(error)
-        }
-      }
-      lines.push(`- ${describeTarget(target)}：${sent ? '已发送' : `失败（${describeError(lastError)}）`}`)
+      const result = await this.sendWithBots(bots, target, rendered)
+      lines.push(`- ${label}：${result.ok ? '已发送' : `失败（${describeError(result.error ?? '')}）`}`)
     }
-    return ['测试通知已处理：', ...lines].join('\n')
+    return lines.join('\n')
   }
 
-  private acceptGlobally(categories: string[]): boolean {
-    const enabled = this.config.notifyEvents.filter((item) => item.enabled).map((item) => item.category)
-    if (!enabled.length) return false
-    return categories.some((category) => enabled.includes(category))
-  }
+  private async process(payload: PushPayload): Promise<void> {
+    const msgtype = typeof payload.msgtype === 'string' && payload.msgtype.trim()
+      ? payload.msgtype.trim().toLowerCase()
+      : 'text'
+    const size = typeof payload.message === 'string' ? payload.message.length : 0
+    debugLog(this.config.debug, '通知', `收到推送：msgtype=${msgtype}，长度=${size}`)
 
-  private acceptTarget(target: NotifyTarget, categories: string[], text: string): boolean {
-    const events = target.events ?? []
-    if (events.length && !categories.some((category) => events.includes(category))) {
-      debugLog(this.config.debug, 'notify', `${describeTarget(target)} 未订阅类别 ${categories.join(',')}`)
-      return false
-    }
-    const keywords = (target.keywords ?? '')
-      .split(/[,，]/)
-      .map((keyword) => keyword.trim())
-      .filter(Boolean)
-    if (!keywords.length) return true
-    const haystack = text.toLowerCase()
-    const hit = keywords.find((keyword) => haystack.includes(keyword.toLowerCase()))
-    if (!hit) {
-      debugLog(this.config.debug, 'notify', `${describeTarget(target)} 未命中关键词 ${keywords.join(',')}`)
-      return false
-    }
-    return true
-  }
-
-  private async deliver(target: NotifyTarget, rendered: RenderedNotification): Promise<void> {
-    const bots = this.activeBots(target.platform)
-    if (!bots.length) {
-      logger.warn(`平台 ${target.platform} 的机器人未连接，通知未发送；请等平台重连后再试。`)
+    if (!this.config.notifyEnabled) {
+      debugLog(this.config.debug, '通知', '通知开关关闭，已忽略推送')
       return
     }
 
-    const chunks = rendered.image ? [] : splitMessage(rendered.text)
-    const mode = rendered.image ? '图片' : this.config.mergeForward ? `合并转发 ${chunks.length} 段` : `${chunks.length} 条文本`
+    this.received += 1
+    const outcome = await renderPayload(payload, {
+      sendImages: this.config.sendImages,
+      notifyImage: this.config.notifyImage,
+      imageWidth: this.config.imageWidth,
+      debug: this.config.debug,
+    })
+    if (!outcome.notification) {
+      const reason = outcome.reason ?? '未知原因'
+      this.drop(msgtype, size, [], reason)
+      this.warnOnce(`render:${reason}`, `[通知] 收到 ${msgtype} 推送（${size} 字符），但没有可发送的内容：${reason}。`)
+      return
+    }
+
+    const rendered = outcome.notification
+    const categories = classifyNotification(rendered.text)
+    debugLog(this.config.debug, '通知', `类别：${categories.join(',')}`)
+
+    if (!this.acceptGlobally(categories)) {
+      this.drop(msgtype, size, categories, '接收类别未启用')
+      this.warnOnce(
+        `category:${categories.join(',')}`,
+        `[通知] 收到${describeCategories(categories)}推送，但「接收类别」里没有启用它，已忽略；用 mas推送 查看当前启用的类别。`,
+      )
+      return
+    }
+
+    const decisions = this.config.notifyTargets.map((target) => ({ target, ...this.acceptTarget(target, categories, rendered.text) }))
+    const targets = decisions.filter((decision) => decision.ok).map((decision) => decision.target)
+    if (!targets.length) {
+      const detail = decisions
+        .map((decision) => `${describeTarget(decision.target)} ${decision.reason ?? '未匹配'}`)
+        .join('；')
+      this.drop(msgtype, size, categories, '没有匹配的推送目标')
+      this.warnOnce(
+        `no-target:${categories.join(',')}`,
+        `[通知] 收到${describeCategories(categories)}推送，但没有匹配的推送目标：${detail}。`,
+      )
+      return
+    }
+
+    const results = await Promise.all(targets.map((target) => this.deliver(target, rendered)))
+    const delivered = results.filter((result) => result.ok)
+    const failures = results.filter((result) => !result.ok)
+    for (const result of failures) {
+      this.warnOnce(`deliver:${result.label}`, `[通知] 发送到 ${result.label} 失败：${describeError(result.error ?? '')}。`)
+    }
+
+    if (!delivered.length) {
+      this.drop(msgtype, size, categories, '发送失败', results)
+      return
+    }
+    this.sent += 1
+    this.record = {
+      at: Date.now(),
+      msgtype,
+      size,
+      categories,
+      outcome: 'sent',
+      targets: delivered.map((result) => result.label),
+      failures: failures.map((result) => result.label),
+    }
+    for (const result of delivered) {
+      logger.info(`[通知] 已发送到 ${result.label} · ${result.mode ?? '文本'}`)
+    }
+  }
+
+  private async deliver(target: NotifyTarget, rendered: RenderedNotification): Promise<DeliverResult> {
+    const label = describeTarget(target)
+    const bots = this.activeBots(target.platform)
+    if (!bots.length) {
+      const error = `平台 ${target.platform} 的机器人未连接`
+      this.warnOnce(`offline:${label}`, `[通知] ${error}，${label} 的通知未发送；等平台重连后再试。`)
+      return { label, ok: false, error }
+    }
+    const result = await this.sendWithBots(bots, target, rendered)
+    return { label, ...result }
+  }
+
+  private async sendWithBots(
+    bots: Bot[],
+    target: NotifyTarget,
+    rendered: RenderedNotification,
+  ): Promise<{ ok: boolean; error?: string; mode?: string }> {
     let lastError = ''
     for (const bot of bots) {
       try {
-        if (rendered.image) {
-          await this.sendTo(bot, target, h.image(rendered.image, 'image/png'))
-        } else if (this.config.mergeForward) {
-          await this.sendTo(bot, target, buildForwardMessage(bot, chunks))
-        } else {
-          for (const chunk of chunks) {
-            await this.sendTo(bot, target, chunk)
-          }
-        }
-        logger.info(`[通知] 已发送到 ${describeTarget(target)}（${mode}）。`)
-        return
+        const mode = await this.sendRendered(bot, target, rendered)
+        return { ok: true, mode }
       } catch (error) {
         lastError = getErrorMessage(error)
-        debugLog(this.config.debug, 'notify', `发送到 ${describeTarget(target)} 失败：${lastError}`)
+        debugLog(this.config.debug, '通知', `发送到 ${describeTarget(target)} 失败：${lastError}`)
+        // 图片被平台拒绝时退回文本，避免整条通知因为一张图而彻底丢失
+        if (rendered.image) {
+          try {
+            const mode = await this.sendText(bot, target, rendered.text)
+            return { ok: true, mode: `${mode}（图片失败后回退）` }
+          } catch (fallbackError) {
+            lastError = getErrorMessage(fallbackError)
+          }
+        }
       }
     }
-    logger.warn(`发送通知到 ${describeTarget(target)} 失败: ${describeError(lastError)}`)
+    return { ok: false, error: lastError }
+  }
+
+  private async sendRendered(bot: Bot, target: NotifyTarget, rendered: RenderedNotification): Promise<string> {
+    if (rendered.image) {
+      await this.sendTo(bot, target, imageElement(rendered.image))
+      return rendered.sourceImage ? '图片' : '图片（文本渲染）'
+    }
+    return this.sendText(bot, target, rendered.text)
+  }
+
+  private async sendText(bot: Bot, target: NotifyTarget, text: string): Promise<string> {
+    const chunks = splitMessage(text)
+    if (!chunks.length) throw new Error('通知正文为空')
+    if (this.config.mergeForward) {
+      await this.sendTo(bot, target, buildForwardMessage(bot, chunks))
+      return `合并转发 ${chunks.length} 段`
+    }
+    for (const chunk of chunks) await this.sendTo(bot, target, chunk)
+    return `${chunks.length} 条文本`
   }
 
   private async sendTo(bot: Bot, target: NotifyTarget, content: string | Element): Promise<void> {
@@ -258,6 +452,58 @@ export class Notifier {
 
   private activeBots(platform: string): Bot[] {
     return (this.ctx.bots as Bot[]).filter((bot) => bot.platform === platform && bot.isActive)
+  }
+
+  private acceptGlobally(categories: string[]): boolean {
+    const enabled = this.config.notifyEvents.filter((item) => item.enabled).map((item) => item.category)
+    if (!enabled.length) return false
+    return categories.some((category) => enabled.includes(category))
+  }
+
+  private acceptTarget(target: NotifyTarget, categories: string[], text: string): { ok: boolean; reason?: string } {
+    const events = target.events ?? []
+    if (events.length && !categories.some((category) => events.includes(category))) {
+      const reason = `未订阅类别（${describeCategories(categories)}）`
+      debugLog(this.config.debug, 'notify', `${describeTarget(target)} ${reason}`)
+      return { ok: false, reason }
+    }
+    const keywords = (target.keywords ?? '')
+      .split(/[,，]/)
+      .map((keyword) => keyword.trim())
+      .filter(Boolean)
+    if (!keywords.length) return { ok: true }
+    const haystack = text.toLowerCase()
+    const hit = keywords.find((keyword) => haystack.includes(keyword.toLowerCase()))
+    if (!hit) {
+      const reason = `未命中关键词（${keywords.join('、')}）`
+      debugLog(this.config.debug, 'notify', `${describeTarget(target)} ${reason}`)
+      return { ok: false, reason }
+    }
+    return { ok: true }
+  }
+
+  private drop(msgtype: string, size: number, categories: string[], reason: string, results: DeliverResult[] = []): void {
+    this.dropped += 1
+    this.record = {
+      at: Date.now(),
+      msgtype,
+      size,
+      categories,
+      outcome: 'dropped',
+      reason,
+      targets: [],
+      failures: results.filter((result) => !result.ok).map((result) => result.label),
+    }
+  }
+
+  /** 同一类原因只提醒一次，避免平台离线时刷屏 */
+  private warnOnce(key: string, message: string): void {
+    const now = Date.now()
+    const last = this.warnings.get(key) ?? 0
+    if (now - last < WARN_INTERVAL) return
+    if (this.warnings.size > 64) this.warnings.clear()
+    this.warnings.set(key, now)
+    logger.warn(message)
   }
 }
 
@@ -274,9 +520,33 @@ function describeTarget(target: NotifyTarget): string {
   return `${target.platform}/${type} ${target.channelId}`
 }
 
-/** 给调试日志用的类别说明 */
+function imageElement(image: NotificationImage): Element {
+  if (typeof image === 'string') return h.image(image)
+  return h.image(image, detectMime(image) ?? 'image/png')
+}
+
+/** 给调试日志与指令用的类别说明 */
 export function describeCategories(categories: string[]): string {
   return categories.map((category) => NOTIFICATION_CATEGORIES[category] ?? category).join('、')
+}
+
+/** mas推送 用的推送目标说明 */
+export function describeTargetSetting(target: { label: string; events: string[]; keywords: string }): string {
+  const filters: string[] = []
+  if (target.events.length) filters.push(`类别 ${describeCategories(target.events)}`)
+  if (target.keywords) filters.push(`关键词 ${target.keywords}`)
+  return `${target.label} · ${filters.length ? filters.join(' · ') : '全部类别'}`
+}
+
+/** mas推送 用的最近一次推送摘要 */
+export function formatPushRecord(record: PushRecord): string {
+  const at = new Date(record.at)
+  const time = `${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+  const categories = record.categories.length ? describeCategories(record.categories) : record.msgtype
+  if (record.outcome === 'sent') {
+    return `${time} ${categories} · 已发送 ${record.targets.length} 个目标${record.failures.length ? ` · ${record.failures.length} 个失败` : ''}`
+  }
+  return `${time} ${categories} · 已丢弃：${record.reason ?? '未知原因'}`
 }
 
 /** OneBot 适配器识别 message 元素上的 forward 标记，把子节点转成转发节点 */

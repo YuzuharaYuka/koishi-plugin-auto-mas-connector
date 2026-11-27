@@ -18,6 +18,24 @@ interface ServerContext extends Context {
   server?: WsCapableServer
 }
 
+export interface PushServerState {
+  mode: 'server' | 'standalone' | 'idle'
+  path: string
+  /** 独立监听时的地址；复用 Koishi 服务时为空 */
+  address?: string
+  /** 已认证的连接数 */
+  connected: number
+  lastConnectedAt?: number
+  lastDisconnectedAt?: number
+}
+
+/** 给 mas.status / mas推送 展示的通道状态；不带「通道」前缀 */
+export function formatChannelState(state: Pick<PushServerState, 'connected' | 'mode'>): string {
+  if (state.connected > 0) return `已连接 ${state.connected} 个`
+  if (state.mode === 'idle') return '未启动'
+  return '未连接'
+}
+
 const AUTH_TIMEOUT = 10_000
 
 /**
@@ -30,6 +48,9 @@ export class PushServer {
   private http?: HttpServer
   private readonly sockets = new Set<WebSocket>()
   private stopped = false
+  private mode: PushServerState['mode'] = 'idle'
+  private lastConnectedAt?: number
+  private lastDisconnectedAt?: number
 
   constructor(
     private readonly ctx: Context,
@@ -46,6 +67,7 @@ export class PushServer {
     const server = (this.ctx as ServerContext).server
     if (server?.ws) {
       this.layer = server.ws(this.config.listenPath, (socket, request) => this.accept(socket, request))
+      this.mode = 'server'
       logger.info(`[推送] 已挂载到 Koishi HTTP 服务，路径 ${this.config.listenPath}。`)
       if (!this.config.token) {
         logger.warn('推送令牌为空，任何能访问该端口的程序都可以伪造 AUTO-MAS 通知。')
@@ -66,6 +88,7 @@ export class PushServer {
     if (this.stopped) return
     this.stopped = true
     for (const socket of this.sockets) socket.close(1001, 'plugin-dispose')
+    if (this.sockets.size) this.lastDisconnectedAt = Date.now()
     this.sockets.clear()
     this.layer?.close()
     this.layer = undefined
@@ -73,6 +96,19 @@ export class PushServer {
     this.wss = undefined
     this.http?.close()
     this.http = undefined
+    this.mode = 'idle'
+  }
+
+  /** 推送通道状态，供 mas.status / mas推送 展示 */
+  getState(): PushServerState {
+    return {
+      mode: this.mode,
+      path: this.config.listenPath,
+      address: this.mode === 'standalone' ? `ws://${this.config.host}:${this.config.port}${this.config.listenPath}` : undefined,
+      connected: this.sockets.size,
+      lastConnectedAt: this.lastConnectedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+    }
   }
 
   private listenStandalone(): void {
@@ -94,6 +130,7 @@ export class PushServer {
 
     this.http = http
     this.wss = wss
+    this.mode = 'standalone'
     if (!this.config.token) {
       logger.warn('推送令牌为空，独立监听下任何能访问该端口的程序都可以伪造 AUTO-MAS 通知。')
     }
@@ -116,7 +153,7 @@ export class PushServer {
       }, AUTH_TIMEOUT)
       timer.unref?.()
     } else {
-      this.sockets.add(socket)
+      this.addSocket(socket)
       logger.info(`[推送] AUTO-MAS 通知通道已连接（${remote}，未启用令牌）。`)
     }
 
@@ -143,7 +180,7 @@ export class PushServer {
         if (timer) clearTimeout(timer)
         timer = undefined
         if (firstAuth) {
-          this.sockets.add(socket)
+          this.addSocket(socket)
           logger.info(`[推送] AUTO-MAS 通知通道已连接（${remote}，已认证）。`)
         }
         return
@@ -174,6 +211,7 @@ export class PushServer {
       timer = undefined
       const wasAuthed = this.sockets.delete(socket)
       if (wasAuthed) {
+        this.lastDisconnectedAt = Date.now()
         logger.info(`[推送] AUTO-MAS 通知通道已断开（code=${code}${reason?.length ? `，${reason.toString()}` : ''}）。`)
       } else {
         debugLog(this.config.debug, 'push', `未认证连接已关闭（code=${code}）。`)
@@ -183,5 +221,11 @@ export class PushServer {
     socket.on('error', (error) => {
       debugLog(this.config.debug, 'push', `连接错误：${getErrorMessage(error)}`)
     })
+  }
+
+  private addSocket(socket: WebSocket): void {
+    if (this.sockets.has(socket)) return
+    this.sockets.add(socket)
+    this.lastConnectedAt = Date.now()
   }
 }

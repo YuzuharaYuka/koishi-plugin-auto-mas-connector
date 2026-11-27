@@ -27,5 +27,19 @@ export declare function expectedPushAddress(config: {
     host: string;
     port: number;
 }): string;
-/** AUTO-MAS 的 HTML 正文转纯文本，保留换行与表格分隔 */
+export declare function decodeHtmlEntities(input: string): string;
+export interface HtmlImageRef {
+    src: string;
+    alt: string;
+}
+/** 取出 HTML 里的图片地址；AUTO-MAS 的六星喜报正文就是一张图，需要单独处理 */
+export declare function extractHtmlImages(input: string): HtmlImageRef[];
+/**
+ * AUTO-MAS 的 HTML 正文转纯文本，保留换行、表格分隔与图片替代文字。
+ * 图片地址不能当正文，但 alt 是唯一的文字线索（六星喜报的整页模板只带一张图）。
+ */
 export declare function htmlToText(input: string): string;
+/** Markdown 正文转纯文本；图片只保留替代文字，链接只保留标题 */
+export declare function markdownToText(input: string): string;
+/** 去掉正文里的内部图片地址，避免把 notify-image:// 当成文字发给用户 */
+export declare function stripImageReferences(input: string): string;

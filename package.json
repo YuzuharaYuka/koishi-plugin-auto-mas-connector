@@ -27,8 +27,12 @@
       "zh": "通过 koishi 连接、查询和控制 [AUTO-MAS](https://doc.auto-mas.top/)，并接收其推送通知"
     }
   },
+  "scripts": {
+    "test": "node --test -r esbuild-register test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
   "dependencies": {
-    "@napi-rs/canvas": "^1.0.11",
+    "@napi-rs/canvas": "1.1.0",
     "ws": "^8.18.0"
   },
   "peerDependencies": {

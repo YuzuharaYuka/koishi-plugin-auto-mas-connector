@@ -1,5 +1,6 @@
 import type { AutoMasClient } from './client'
 import type { Config } from './config'
+import { formatChannelState, type PushServerState } from './push'
 import type {
   CoreHealth,
   EmulatorGetOut,
@@ -50,14 +51,17 @@ export function formatStatus(
   health: CoreHealth,
   snapshot: TaskRuntimeSnapshot,
   push?: PushSettingInfo,
+  channel?: Pick<PushServerState, 'connected' | 'mode'>,
 ): string {
   const version = health.version ?? '未知版本'
   const state = health.ready ? '就绪' : '未就绪'
   const tasks = snapshot.tasks ?? []
   const scheduled = snapshot.scheduledScripts ?? []
   const lines = [`AUTO-MAS ${version} · ${state}`, `运行中 ${tasks.length} · 已安排脚本 ${scheduled.length}`]
+  const channelLabel = channel ? `通道${formatChannelState(channel)}` : ''
   if (push) {
-    lines.push(push.enabled ? `推送 已启用 · ${push.address || '地址未设置'}` : '推送 未启用')
+    const suffix = channelLabel ? ` · ${channelLabel}` : ''
+    lines.push(push.enabled ? `推送 已启用 · ${push.address || '地址未设置'}${suffix}` : `推送 未启用${suffix}`)
   }
   if (!tasks.length) {
     lines.push('', '当前没有运行中的任务')
