@@ -8,6 +8,14 @@ export interface PushSettingInfo {
     enabled: boolean;
     address: string;
     tokenConfigured: boolean;
+    /** AUTO-MAS 的「发送六星通知」开关 */
+    sixStar: boolean;
+    /** AUTO-MAS 的「发送统计信息」开关 */
+    statistic: boolean;
+    /** AUTO-MAS 的「社区签到通知」开关 */
+    gameSign: boolean;
+    /** AUTO-MAS 的「任务结果推送时间」：不推送 / 任何时刻 / 仅失败时 */
+    taskResult: string;
 }
 export declare function readPushSetting(setting: SettingGetOut | undefined): PushSettingInfo;
 export declare function formatStatus(health: CoreHealth, snapshot: TaskRuntimeSnapshot, push?: PushSettingInfo, channel?: Pick<PushServerState, 'connected' | 'mode'>): string;

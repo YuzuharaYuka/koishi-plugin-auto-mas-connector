@@ -78,6 +78,8 @@ export declare class Notifier {
     private process;
     private deliver;
     private sendWithBots;
+    /** 最保守的发送方式：不合并转发、不用图片，逐条发正文 */
+    private sendPlain;
     private sendRendered;
     private sendText;
     private sendTo;

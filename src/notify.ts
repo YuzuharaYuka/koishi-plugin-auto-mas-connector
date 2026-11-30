@@ -106,7 +106,7 @@ export async function renderPayload(payload: PushPayload, options: RenderOptions
   // text / markdown / 未知类型按文字处理，先清掉内部图片地址，避免把 notify-image:// 发给用户
   const text = type === 'markdown' ? markdownToText(message) : stripImageReferences(message)
   if (!text.trim()) return { reason: '推送正文为空' }
-  return { notification: { text } }
+  return { notification: await renderTextNotification(text, options) }
 }
 
 async function renderHtml(message: string, options: RenderOptions): Promise<RenderOutcome> {
@@ -127,8 +127,26 @@ async function renderHtml(message: string, options: RenderOptions): Promise<Rend
     if (!images.length) return { reason: '推送正文为空' }
     return { reason: options.sendImages ? '推送正文只有图片，且图片数据无法读取' : '推送正文只有图片，且图片转发已关闭' }
   }
-  if (!options.notifyImage) return { notification: { text } }
+  return { notification: await renderTextNotification(text, options, true) }
+}
 
+/** 过长的正文渲染成图片会被截断，超过这个范围就按文本发送 */
+const MAX_IMAGE_TEXT_LENGTH = 1000
+const MAX_IMAGE_TEXT_LINES = 40
+
+async function renderTextNotification(
+  text: string,
+  options: RenderOptions,
+  always = false,
+): Promise<RenderedNotification> {
+  // HTML 通知一直按图片发送；纯文本只在内容较短时转图片，长文本继续用合并转发
+  const short = text.length <= MAX_IMAGE_TEXT_LENGTH && text.split(/\r?\n/).length <= MAX_IMAGE_TEXT_LINES
+  if (!options.notifyImage || (!always && !short)) return { text }
+  const image = await renderTextImage(text, options)
+  return image ? { text, image } : { text }
+}
+
+async function renderTextImage(text: string, options: RenderOptions): Promise<Buffer | undefined> {
   try {
     const html = text
       .split(/\r?\n/)
@@ -137,12 +155,12 @@ async function renderHtml(message: string, options: RenderOptions): Promise<Rend
       .map((line) => `<p>${escapeHtml(line)}</p>`)
       .join('')
     const image = await renderNotificationImage(html, { width: options.imageWidth })
-    if (image) return { notification: { text, image } }
+    if (image) return image
     debugLog(options.debug, '通知', '文本渲染图片为空，回退文本')
   } catch (error) {
     debugLog(options.debug, '通知', `文本渲染图片失败，回退文本: ${getErrorMessage(error)}`)
   }
-  return { notification: { text } }
+  return undefined
 }
 
 function escapeHtml(value: string): string {
@@ -188,12 +206,27 @@ export function classifyNotification(text: string): string[] {
   if (/测试|\btest\b/i.test(text)) add('test')
   // 六星喜报的标题带「六星」或「喜报」，正文固定是「好羡慕~」；任一命中都算六星
   if (/六星|6星|喜报|好羡慕/i.test(text)) add('sixStar')
-  if (/签到/i.test(text)) add('sign')
-  if (/材料|收获/i.test(text)) add('material')
-  if (/活动|卡池|公告|理智/i.test(text)) add('activity')
+  const sign = /签到/i.test(text)
+  if (sign) add('sign')
+  const material = /材料|收获/i.test(text)
+  if (material) add('material')
+  if (/活动|卡池|公告/i.test(text)) add('activity')
+  // 停服维护、需要更新客户端、需要人工登录都是 AUTO-MAS 的失败信号，同时算「异常」，
+  // 只订阅旧类别（异常）的用户也不会漏收
+  if (/停服|维护中|停机维护|正在维护/i.test(text)) {
+    add('maintenance')
+    add('error')
+  }
+  if (/需要更新|更新游戏客户端|客户端需要更新|游戏需要手动更新|更新提示/i.test(text)) {
+    add('update')
+    add('error')
+  }
+  if (/需要登录|人工介入|请在\s*\d+\s*分钟内|通行证登录/i.test(text)) add('error')
   if (/\berror\b|异常|失败|错误|未送达/i.test(text)) add('error')
-  if (/统计报告|统计|报告/i.test(text)) add('statistic')
-  if (/自动代理|任务|完成|成功/i.test(text)) add('task')
+  const statistic = /统计报告|统计/i.test(text)
+  if (statistic) add('statistic')
+  // 签到、统计、材料报告里也会出现「成功 / 完成」，已经归到各自类别就不再重复算任务完成
+  if (!statistic && !sign && !material && /任务|完成|成功/i.test(text)) add('task')
   if (!categories.length) add('other')
   return categories
 }
@@ -409,18 +442,26 @@ export class Notifier {
       } catch (error) {
         lastError = getErrorMessage(error)
         debugLog(this.config.debug, '通知', `发送到 ${describeTarget(target)} 失败：${lastError}`)
-        // 图片被平台拒绝时退回文本，避免整条通知因为一张图而彻底丢失
-        if (rendered.image) {
-          try {
-            const mode = await this.sendText(bot, target, rendered.text)
-            return { ok: true, mode: `${mode}（图片失败后回退）` }
-          } catch (fallbackError) {
-            lastError = getErrorMessage(fallbackError)
-          }
+      }
+      // 图片或合并转发失败时退回逐条纯文本，平台不支持某种发送方式时通知仍能到达
+      if (rendered.image || this.config.mergeForward) {
+        try {
+          const mode = await this.sendPlain(bot, target, rendered.text)
+          return { ok: true, mode: `${mode}（回退）` }
+        } catch (fallbackError) {
+          lastError = getErrorMessage(fallbackError)
         }
       }
     }
     return { ok: false, error: lastError }
+  }
+
+  /** 最保守的发送方式：不合并转发、不用图片，逐条发正文 */
+  private async sendPlain(bot: Bot, target: NotifyTarget, text: string): Promise<string> {
+    const chunks = splitMessage(text)
+    if (!chunks.length) throw new Error('通知正文为空')
+    for (const chunk of chunks) await this.sendTo(bot, target, chunk)
+    return `${chunks.length} 条文本`
   }
 
   private async sendRendered(bot: Bot, target: NotifyTarget, rendered: RenderedNotification): Promise<string> {

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { classifyNotification, describeCategories, renderPayload, splitMessage } from '../src/notify'
+import { normalizeConfig } from '../src/config'
+import { Notifier, classifyNotification, describeCategories, renderPayload, splitMessage } from '../src/notify'
 import { extractHtmlImages, htmlToText, markdownToText, stripImageReferences } from '../src/utils'
 
 const OPTIONS = { sendImages: true, notifyImage: true, imageWidth: 720, debug: false }
@@ -17,6 +18,40 @@ test('六星通知的每种文字线索都归入六星', () => {
     assert.ok(classifyNotification(sample).includes('sixStar'), sample)
   }
   assert.equal(describeCategories(['sixStar']), '六星')
+})
+
+test('维护、更新与人工登录提示归入对应类别，并同时算异常', () => {
+  const maintenance = classifyNotification('游戏停服维护中：Arknights\n游戏停服维护中（Arknights 官服），本次已跳过，下次定时照常运行')
+  assert.ok(maintenance.includes('maintenance'))
+  assert.ok(maintenance.includes('error'))
+
+  const update = classifyNotification('需要更新游戏客户端：Arknights\n需要更新游戏客户端（Arknights 官服），本次未能运行')
+  assert.ok(update.includes('update'))
+  assert.ok(update.includes('error'))
+
+  const login = classifyNotification('用户「ccy」需要在 5 分钟内登录米哈游通行证（扫码或密码均可），请在 5 分钟内完成')
+  assert.ok(login.includes('error'))
+})
+
+test('任务报告与统计报告不再互相误判', () => {
+  assert.deepEqual(classifyNotification('11-28 | ccy 的自动代理任务报告\n任务开始时间: 2026-11-28\n已完成数: 1'), ['task'])
+  const statistics = classifyNotification('11-28 |v| ccy 的自动代理统计报告\n理智剩余: 1\nMAA执行结果: 代理任务全部完成')
+  assert.ok(statistics.includes('statistic'))
+  assert.ok(!statistics.includes('task'))
+})
+
+test('签到与材料报告不重复算任务完成', () => {
+  assert.deepEqual(classifyNotification('社区签到\n签到结果：森空岛 成功'), ['sign'])
+  assert.deepEqual(classifyNotification('材料收获\n龙门币: 12000'), ['material'])
+})
+
+test('「已是最新版本」「维护完成」不会被当成更新或维护信号', () => {
+  const latest = classifyNotification('游戏客户端已是最新版本')
+  assert.ok(!latest.includes('update'))
+  assert.ok(!latest.includes('error'))
+  const done = classifyNotification('维护完成，自动代理任务全部完成')
+  assert.ok(!done.includes('maintenance'))
+  assert.ok(done.includes('task'))
 })
 
 test('英文单词不会误判为测试通知', () => {
@@ -83,4 +118,51 @@ test('长文本按消息上限拆分且不丢内容', () => {
   const chunks = splitMessage(lines.join('\n'), 100)
   assert.ok(chunks.every((chunk) => chunk.length <= 100))
   assert.deepEqual(chunks.join('\n').split('\n'), lines)
+})
+
+function makeBot(sent: unknown[], failForward = false) {
+  const bot = {
+    platform: 'onebot',
+    isActive: true,
+    selfId: '1',
+    async sendMessage(_channelId: string, content: { type?: string }) {
+      if (failForward && content?.type === 'message') throw new Error('平台不支持合并转发')
+      sent.push(content)
+      return []
+    },
+    async sendPrivateMessage(channelId: string, content: { type?: string }) {
+      return this.sendMessage(channelId, content)
+    },
+  }
+  return bot
+}
+
+function notifierOf(sent: unknown[], failForward = false, overrides: Record<string, unknown> = {}) {
+  const config = normalizeConfig({
+    notifyTargets: [{ platform: 'onebot', channelType: 'private', channelId: '1', events: [], keywords: '' }],
+    ...overrides,
+  })
+  return new Notifier({ bots: [makeBot(sent, failForward)] } as never, config)
+}
+
+test('短文本通知渲染为图片，长文本保留文本', async () => {
+  const short = await renderPayload(
+    { msgtype: 'text', message: '游戏活动提醒\n\n【明日方舟】\n熔炉还魂记：今日开始' },
+    OPTIONS,
+  )
+  assert.ok(Buffer.isBuffer(short.notification?.image))
+
+  const long = await renderPayload({ msgtype: 'text', message: '第 1 行\n'.repeat(60) }, OPTIONS)
+  assert.equal(long.notification?.image, undefined)
+  assert.ok(long.notification?.text.includes('第 1 行'))
+})
+
+test('合并转发失败时回退逐条纯文本', async () => {
+  const sent: unknown[] = []
+  const notifier = notifierOf(sent, true, { notifyImage: false })
+  await notifier.handle({ msgtype: 'text', message: '游戏活动提醒\n\n【明日方舟】\n熔炉还魂记：今日开始' })
+  assert.equal(sent.length, 1)
+  assert.equal(typeof sent[0], 'string')
+  assert.ok((sent[0] as string).includes('活动提醒'))
+  assert.equal(notifier.getReport().last?.outcome, 'sent')
 })

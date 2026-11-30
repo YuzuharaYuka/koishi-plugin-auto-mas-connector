@@ -840,7 +840,7 @@ export function registerCommands(deps: CommandDependencies): void {
     .option('disable', '-d, --disable 关闭 AUTO-MAS 的 Koishi 推送')
     .option('test', '-t, --test 让 AUTO-MAS 发一条测试通知')
     .usage(
-      '查看或修改 AUTO-MAS 的 Koishi 推送设置，并列出推送通道状态、接收类别、推送目标与最近一次推送结果。\n' +
+      '查看或修改 AUTO-MAS 的 Koishi 推送设置，并列出推送通道状态、接收类别、AUTO-MAS 通知开关、推送目标与最近一次推送结果。\n' +
       '启用时默认使用 ws://127.0.0.1:5140' + DEFAULT_LISTEN_PATH + '，也可在参数里写完整地址；令牌跟随插件配置。\n' +
       'AUTO-MAS 只在启动时初始化推送通道，修改后需要重启一次。',
     )
@@ -900,12 +900,17 @@ export function registerCommands(deps: CommandDependencies): void {
           `建议 ${expected}`,
           `通道 ${formatChannelState(push.getState())}`,
           `通知 ${report.enabled ? '已开启' : '已关闭'} · 接收 ${report.enabledCategories.length} 类 · 目标 ${report.targets.length} 个`,
+          `AUTO-MAS 开关 六星 ${pushSetting.sixStar ? '开' : '关'} · 统计 ${pushSetting.statistic ? '开' : '关'} · 社区签到 ${pushSetting.gameSign ? '开' : '关'} · 任务结果 ${pushSetting.taskResult}`,
         ]
         if (report.enabledCategories.length) lines.push(`类别 ${describeCategories(report.enabledCategories)}`)
-        if (report.missingCategories.length) lines.push(`未列出 ${describeCategories(report.missingCategories)}（这些类别的推送会被丢弃）`)
+        if (report.missingCategories.length) lines.push(`未列出 ${describeCategories(report.missingCategories)}（不会单独订阅）`)
         for (const target of report.targets) lines.push(`· ${describeTargetSetting(target)}`)
         if (report.last) lines.push(`最近 ${formatPushRecord(report.last)}`)
         if (report.received) lines.push(`累计 收到 ${report.received} · 已发送 ${report.sent} · 丢弃 ${report.dropped}`)
+        if (!pushSetting.sixStar) lines.push('六星通知未开启：在 AUTO-MAS 设置里打开「发送六星通知」')
+        if (!pushSetting.statistic) lines.push('统计通知未开启：在 AUTO-MAS 设置里打开「发送统计信息」')
+        if (!pushSetting.gameSign) lines.push('社区签到通知未开启：在 AUTO-MAS 设置里打开「社区签到通知」')
+        if (pushSetting.taskResult === '不推送') lines.push('任务结果推送为「不推送」：任务报告、维护与更新提示都不会发送')
         if (!pushSetting.enabled) lines.push('启用：mas推送 -e，写入后重启 AUTO-MAS')
         else if (pushSetting.address && pushSetting.address !== expected) lines.push('当前地址与建议值不同，如有需要可重新执行 mas推送 -e')
         else lines.push('修改设置后需重启 AUTO-MAS 才会生效')

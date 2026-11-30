@@ -17,6 +17,8 @@ export const NOTIFICATION_CATEGORIES: Record<string, string> = {
   error: '异常',
   sixStar: '六星',
   activity: '活动提醒',
+  maintenance: '维护提醒',
+  update: '更新提醒',
   sign: '社区签到',
   material: '材料收获',
   test: '测试通知',
@@ -77,7 +79,7 @@ AUTO-MAS 控制台
 
 其他
 · mas测试 [-s] — 给聊天目标发测试通知；-s 发六星样例
-· mas推送 [-e|-d|-t] — 查看推送与通知生效范围，或修改 AUTO-MAS 推送设置
+· mas推送 [-e|-d|-t] — 查看推送、类别、AUTO-MAS 开关与最近推送，或修改 AUTO-MAS 推送设置
 · mas我是谁 — 查看自己的平台标识
 
 名称支持模糊匹配，ID 支持前缀；查询类所有人可用
@@ -101,11 +103,13 @@ export const USAGE_MARKDOWN = `
 | \`mas.power [操作] -y\` | \`mas电源\` | 任务结束后控制电脑关机、重启、休眠 |
 | \`mas.process [操作] -y\` | \`mas进程\` | 查看、关闭、启动或重启 AUTO-MAS 进程 |
 | \`mas.screenshot [窗口]\` | \`mas截图\` | 按配置截图；\`-a\` 用 ADB |
-| \`mas.push [地址]\` | \`mas推送\` | 查看推送、接收类别与最近推送；\`-e\` 启用、\`-d\` 关闭、\`-t\` 测试 |
+| \`mas.push [地址]\` | \`mas推送\` | 查看推送、类别、AUTO-MAS 开关与最近推送；\`-e\` 启用、\`-d\` 关闭、\`-t\` 测试 |
 | \`mas.test [-s]\` | \`mas测试\` | 给聊天目标发测试通知；\`-s\` 发六星样例 |
 | \`mas.whoami\` | \`mas我是谁\` | 查看自己的平台标识 |
 
 查询类指令所有人可用，控制类指令仅管理员。名称支持模糊匹配，ID 支持前缀
+
+通知类别按正文关键词归类：统计报告、任务完成、异常、六星、活动提醒、维护提醒、更新提醒、社区签到、材料收获、测试通知、其他；维护、更新与人工登录同时计入「异常」
 
 **接入 AUTO-MAS**：在 AUTO-MAS 的通知设置中启用 Koishi，地址填 \`ws://<Koishi 地址>:<端口>/AUTO_MAS\`，保存后重启一次 AUTO-MAS；也可以用 \`mas推送 -e\` 写入。webhook 通道与 Koishi 通道不同，webhook 指向 \`/AUTO_MAS\` 不会被本插件接收。
 `

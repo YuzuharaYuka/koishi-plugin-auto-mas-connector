@@ -142,13 +142,13 @@ export const Config: Schema<Config> = Schema.intersect([
       .description('接收 AUTO-MAS 推送'),
     notifyImage: Schema.boolean()
       .default(true)
-      .description('把通知文本渲染为图片发送'),
+      .description('把通知渲染为图片发送；过长的文本仍用合并转发'),
     sendImages: Schema.boolean()
       .default(true)
       .description('转发推送中的图片'),
     mergeForward: Schema.boolean()
       .default(true)
-      .description('文本通知使用合并转发'),
+      .description('文本通知使用合并转发；平台不支持时自动回退为逐条文本'),
     imageWidth: Schema.number()
       .min(480)
       .max(1200)
